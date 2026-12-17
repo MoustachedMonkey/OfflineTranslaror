@@ -12,6 +12,9 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -293,6 +296,7 @@ class MainActivity : Activity() {
     private fun start() {
         val m = model(); val md = mode()
         finals.clear(); partial.set(null); lastFinal.set(0); shownPartial = 0
+        resetPara(); paraClosed = false
         liveOut.text = ""; liveIn.text = ""
         var audio = 0.0; var calc = 0.0
         val job = scope.launch {
@@ -313,23 +317,27 @@ class MainActivity : Activity() {
             val worker = launch(Dispatchers.Default) {
                 for (w in wake) while (isActive) {
                     val f = finals.poll()
+                    if (f != null && f.second.isEmpty()) {  // pausa larga: cerrar párrafo
+                        withContext(Dispatchers.Main) { closePara(md) }; continue
+                    }
                     if (f != null) {
                         val a = System.nanoTime(); val text = decode(f.second)
                         calc += (System.nanoTime() - a) / 1e9; audio += f.second.size / 16000.0
                         lastFinal.set(f.first)
                         withContext(Dispatchers.Main) {
-                            speedText = "%.2f×".format(calc / audio); onText(f.first, text, true, md)
+                            speedText = "%.2f×".format(calc / audio); onFinal(text, md)
                         }
                         continue
                     }
                     val p = partial.getAndSet(null) ?: break
                     if (p.first <= lastFinal.get()) continue
                     val text = decode(p.second)
-                    withContext(Dispatchers.Main) { onText(p.first, text, false, md) }
+                    withContext(Dispatchers.Main) { if (p.first > lastFinal.get()) onPartial(text, md) }
                 }
             }
             withContext(Dispatchers.IO) { capture { wake.trySend(Unit) } }
             wake.trySend(Unit); delay(300); wake.close(); worker.join()
+            closePara(md)
         }
         listenJob = job
         job.invokeOnCompletion { scope.launch { if (listenJob === job) listenJob = null; refresh() } }
@@ -337,7 +345,7 @@ class MainActivity : Activity() {
 
     /** Micro → VAD. Mientras alguien habla, cada 0,5 s manda un borrador; al cerrar la frase, la versión final. */
     private suspend fun capture(wake: () -> Unit) {
-        val vad = buildVad(vadFile, 8f)
+        val vad = buildVad(vadFile, 12f)
         val minBuf = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         @Suppress("MissingPermission")
         val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
@@ -346,6 +354,7 @@ class MainActivity : Activity() {
         val pre = ArrayDeque<FloatArray>()      // ~0,4 s de audio previo
         val cur = ArrayList<FloatArray>()        // frase en curso
         var curLen = 0; var sinceDraft = 0; var utt = 1; var active = false
+        var silent = 0; var spokeSinceBreak = false
         fun snapshot(): FloatArray {
             val out = FloatArray(curLen); var o = 0
             for (c in cur) { c.copyInto(out, o); o += c.size }; return out
@@ -366,7 +375,11 @@ class MainActivity : Activity() {
                 pre.addLast(f); if (pre.size > 12) pre.removeFirst()
                 var emitted = false
                 while (!vad.empty()) { finals.add(utt to vad.front().samples); vad.pop(); utt++; emitted = true }
-                if (emitted) { active = false; cur.clear(); curLen = 0; wake() }
+                if (emitted) { active = false; cur.clear(); curLen = 0; spokeSinceBreak = true; silent = 0; wake() }
+                if (speaking) silent = 0 else silent += n
+                if (!speaking && !active && spokeSinceBreak && silent >= 16000 * 5 / 2) {  // 2,5 s callado
+                    finals.add(utt to FloatArray(0)); spokeSinceBreak = false; wake()
+                }
                 else if (active && sinceDraft >= 8000 && curLen >= 8000) {
                     sinceDraft = 0; partial.set(utt to snapshot()); wake()
                 }
@@ -379,33 +392,121 @@ class MainActivity : Activity() {
     }
 
     // ---------- Traducción y pantalla ----------
-    private fun onText(utt: Int, src: String, final: Boolean, md: Mode) {
-        if (src.isEmpty()) return
-        if (!final && utt < shownPartial) return
-        shownPartial = maxOf(shownPartial, utt)
-        val show = { out: String ->
-            if (utt >= shownPartial) {
-                liveOut.text = out; liveIn.text = src
-                liveOut.setTextColor(if (final) TEXT else Color.rgb(200, 200, 210))
+    // Párrafo en curso: las frases terminadas se traducen una vez y se quedan fijas;
+    // solo se rehace la parte que aún se está diciendo.
+    private class Frozen(val src: String) { var out: String? = null }
+    private var paraId = 0
+    private var finalsText = ""          // texto ya confirmado (frases cerradas por el VAD)
+    private var frozenLen = 0            // caracteres de finalsText ya traducidos y fijados
+    private val frozen = ArrayList<Frozen>()
+    private var hyp = ""; private var prevHyp = ""; private var stableHyp = ""
+    private var tailOut = ""; private var tailSeq = 0
+    private var paraClosed = false
+
+    private fun resetPara() {
+        paraId++; finalsText = ""; frozenLen = 0; frozen.clear()
+        hyp = ""; prevHyp = ""; stableHyp = ""; tailOut = ""; tailSeq++
+    }
+
+    /** Traduce detectando el idioma si el modo es automático. */
+    private fun translateText(text: String, md: Mode, cb: (String) -> Unit) {
+        val go = { lang: String ->
+            val key = "$lang>${md.tgt}"
+            when {
+                lang == md.tgt -> cb(text)
+                key in translatorReady -> translators.getValue(key).translate(text)
+                    .addOnSuccessListener(cb).addOnFailureListener { cb(text) }
+                else -> cb(text)
             }
-            if (final) {
-                addHistory(out, src)
+        }
+        if (md.src != "auto") go(md.src)
+        else langId.identifyLanguage(text)
+            .addOnSuccessListener { c -> go(if (c == "en" || c == "es") c else "fr") }
+            .addOnFailureListener { go("fr") }
+    }
+
+    private fun startIfClosed() {
+        if (!paraClosed) return
+        paraClosed = false
+        val out = frozen.joinToString(" ") { it.out ?: "" }.trim()
+        val src = finalsText.trim()
+        if (out.isNotEmpty()) addHistory(out, src)
+        resetPara()
+    }
+
+    private fun onPartial(text: String, md: Mode) {
+        if (text.isEmpty()) return
+        startIfClosed()
+        // Palabras que coinciden con el borrador anterior = estables
+        val a = prevHyp.split(" "); val b = text.split(" ")
+        var k = 0; while (k < a.size && k < b.size && a[k] == b[k]) k++
+        stableHyp = b.take(k).joinToString(" ")
+        prevHyp = text; hyp = text
+        updatePara(md)
+    }
+
+    private fun onFinal(text: String, md: Mode) {
+        prevHyp = ""; hyp = ""; stableHyp = ""
+        if (text.isEmpty()) { render(); return }
+        startIfClosed()
+        finalsText = (finalsText + " " + text).trim()
+        freezeSentences(md, all = false)
+        if (frozenLen == finalsText.length && finalsText.length > 500) { closePara(md); return }  // párrafo muy largo
+        updatePara(md)
+    }
+
+    private fun closePara(md: Mode) {
+        if (paraClosed || finalsText.isEmpty()) return
+        freezeSentences(md, all = true)
+        tailOut = ""; tailSeq++; hyp = ""; stableHyp = ""
+        paraClosed = true
+        render()
+    }
+
+    /** Fija las frases completas (con punto) del texto confirmado. Con all=true fija también el resto. */
+    private fun freezeSentences(md: Mode, all: Boolean) {
+        val rest = finalsText.substring(frozenLen)
+        val re = Regex("""[^.!?…]*[.!?…]+["»)]*\s*""")
+        var used = 0
+        for (m in re.findAll(rest)) { if (m.range.first != used) break; used = m.range.last + 1 }
+        if (all || rest.length - used > 160) used = rest.length  // sin puntos pero ya muy largo
+        if (used == 0) return
+        rest.substring(0, used).trim().takeIf { it.isNotEmpty() }?.let { piece ->
+            val fz = Frozen(piece); frozen += fz; val pid = paraId
+            translateText(piece, md) { out ->
+                if (pid != paraId) return@translateText
+                fz.out = out; render()
                 if (md.speak) tts?.speak(out, TextToSpeech.QUEUE_ADD, null, null)
             }
         }
-        val translate = { lang: String ->
-            val key = "$lang>${md.tgt}"
-            when {
-                lang == md.tgt -> show(src)
-                key in translatorReady -> translators.getValue(key).translate(src)
-                    .addOnSuccessListener { show(it) }.addOnFailureListener { show(src) }
-                else -> show(src)
-            }
+        frozenLen += used
+    }
+
+    private fun updatePara(md: Mode) {
+        val tail = (finalsText.substring(frozenLen) + " " + hyp).trim()
+        val seq = ++tailSeq; val pid = paraId
+        if (tail.isEmpty()) { tailOut = ""; render(); return }
+        translateText(tail, md) { out -> if (seq == tailSeq && pid == paraId) { tailOut = out; render() } }
+        render()
+    }
+
+    private fun render() {
+        val fixed = frozen.joinToString(" ") { it.out ?: "…" }.trim()
+        val outSb = SpannableStringBuilder(fixed)
+        if (tailOut.isNotEmpty()) {
+            if (outSb.isNotEmpty()) outSb.append(" ")
+            val st = outSb.length; outSb.append(tailOut)
+            outSb.setSpan(ForegroundColorSpan(Color.rgb(170, 170, 180)), st, outSb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
-        if (md.src != "auto") translate(md.src)
-        else langId.identifyLanguage(src)
-            .addOnSuccessListener { c -> translate(if (c == "en" || c == "es") c else "fr") }
-            .addOnFailureListener { translate("fr") }
+        liveOut.setTextColor(TEXT); liveOut.text = outSb
+        val srcSb = SpannableStringBuilder((finalsText + " " + stableHyp).trim())
+        val unstable = hyp.removePrefix(stableHyp).trim()
+        if (unstable.isNotEmpty()) {
+            if (srcSb.isNotEmpty()) srcSb.append(" ")
+            val st = srcSb.length; srcSb.append(unstable)
+            srcSb.setSpan(ForegroundColorSpan(Color.rgb(95, 95, 102)), st, srcSb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        liveIn.text = srcSb
     }
 
     private fun addHistory(out: String, src: String) {

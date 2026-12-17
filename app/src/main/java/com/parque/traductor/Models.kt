@@ -96,7 +96,7 @@ fun buildVad(vadFile: File, maxSeconds: Float) = Vad(
     config = VadModelConfig(
         sileroVadModelConfig = SileroVadModelConfig(
             model = vadFile.absolutePath, threshold = 0.45f,
-            minSilenceDuration = 0.35f, minSpeechDuration = 0.25f,
+            minSilenceDuration = 0.6f, minSpeechDuration = 0.25f,
             windowSize = 512, maxSpeechDuration = maxSeconds,
         ),
         sampleRate = 16000, numThreads = 1,
