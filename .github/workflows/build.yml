@@ -17,9 +17,9 @@ jobs:
           url=$(gh api repos/k2-fsa/sherpa-onnx/releases/latest --jq '.assets[] | select(.name|test("^sherpa-onnx-v?[0-9.]+\\.aar$")) | .browser_download_url' | head -1)
           echo "AAR: $url"; curl -fsSL -o app/libs/sherpa-onnx.aar "$url"
       - run: gradle assembleDebug --no-daemon
-      - run: cp app/build/outputs/apk/debug/app-debug.apk TraductorParque.apk
+      - run: cp app/build/outputs/apk/debug/app-debug.apk OfflineTraductor.apk
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
-          name: Traductor Parque build ${{ github.run_number }}
-          files: TraductorParque.apk
+          name: OfflineTraductor build ${{ github.run_number }}
+          files: OfflineTraductor.apk

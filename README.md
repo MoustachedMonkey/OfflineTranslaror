@@ -1,4 +1,4 @@
-# Traductor Parque (FR/EN ⇄ ES, sin internet)
+# OfflineTraductor (FR/EN ⇄ ES, sin internet)
 
 App Android para subtítulos en español de lo que se oye en francés, todo dentro del móvil.
 
@@ -18,7 +18,7 @@ App Android para subtítulos en español de lo que se oye en francés, todo dent
 3. La línea azul indica la velocidad: por debajo de 0,5× va sobrado; por encima de 1× se va retrasando.
 
 ## Compilar
-Cada push a `main` lanza GitHub Actions y publica `TraductorParque.apk` en *Releases*.
+Cada push a `main` lanza GitHub Actions y publica `OfflineTraductor.apk` en *Releases*.
 
 ## Voz en francés sin internet
 Ajustes de Android › Idioma › Salida de texto a voz › motor de Google › instala la voz **Français (France)**.

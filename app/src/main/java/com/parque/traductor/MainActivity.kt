@@ -129,7 +129,7 @@ class MainActivity : Activity() {
         // Cabecera
         val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         header.addView(TextView(this).apply {
-            text = "Traductor"; textSize = 24f; setTextColor(TEXT); setTypeface(null, Typeface.BOLD)
+            text = "OfflineTraductor"; textSize = 24f; setTextColor(TEXT); setTypeface(null, Typeface.BOLD)
         }, LinearLayout.LayoutParams(0, -2, 1f))
         header.addView(TextView(this).apply {
             text = "🎚"; textSize = 24f; setTextColor(DIM); setPadding(dp(12), dp(4), dp(8), dp(4))
