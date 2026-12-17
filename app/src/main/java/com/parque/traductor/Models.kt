@@ -9,17 +9,65 @@ import java.net.URL
 
 private const val BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
 
-data class AsrModel(val id: String, val label: String, val archive: String, val kind: String)
+data class AsrModel(
+    val id: String, val name: String, val size: String, val tag: String,
+    val archive: String, val kind: String, val info: String,
+) { val label get() = "$name · $size" }
+
+private const val WHISPER_NOTE = "\n\nCómo funciona: Whisper (OpenAI) está entrenado con unas 680.000 horas de audio en 99 idiomas. " +
+    "Procesa el audio en ventanas de hasta 30 segundos, así que incluso un trozo corto cuesta bastante cálculo. " +
+    "Con música o silencio a veces se inventa frases (\"alucinaciones\"). Pone puntuación y mayúsculas. Licencia MIT."
 
 /** Modelos a comparar. Todos funcionan sin internet una vez descargados. */
 val MODELS = listOf(
-    AsrModel("parakeet", "Parakeet TDT v3 (NVIDIA) · ~640 MB · rápido", "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "transducer"),
-    AsrModel("w-small", "Whisper small · ~360 MB", "sherpa-onnx-whisper-small", "whisper"),
-    AsrModel("w-base", "Whisper base · ~150 MB", "sherpa-onnx-whisper-base", "whisper"),
-    AsrModel("w-tiny", "Whisper tiny · ~100 MB · muy rápido", "sherpa-onnx-whisper-tiny", "whisper"),
-    AsrModel("w-medium", "Whisper medium · ~950 MB · lento", "sherpa-onnx-whisper-medium", "whisper"),
-    AsrModel("w-turbo", "Whisper large-v3-turbo · ~1 GB · muy lento", "sherpa-onnx-whisper-turbo", "whisper"),
+    AsrModel("parakeet", "Parakeet TDT v3", "640 MB", "Muy rápido · recomendado",
+        "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", "transducer",
+        "Modelo de NVIDIA de 600 millones de parámetros (versión int8). Reconoce 25 idiomas europeos, " +
+        "entre ellos francés, inglés y español, y detecta el idioma solo, por lo que ignora el idioma elegido arriba. " +
+        "Usa una arquitectura transductor (TDT) que salta los tramos sin voz, por eso es mucho más rápido que Whisper " +
+        "con una precisión parecida o mejor en idiomas europeos. Pone puntuación y mayúsculas. Licencia CC-BY-4.0."),
+    AsrModel("w-tiny", "Whisper tiny", "100 MB", "Muy rápido · poco preciso",
+        "sherpa-onnx-whisper-tiny", "whisper",
+        "El Whisper más pequeño: 39 millones de parámetros. Va rápido en cualquier móvil pero comete bastantes errores, " +
+        "sobre todo con ruido o acentos." + WHISPER_NOTE),
+    AsrModel("w-base", "Whisper base", "150 MB", "Rápido · precisión justa",
+        "sherpa-onnx-whisper-base", "whisper",
+        "74 millones de parámetros. Algo mejor que tiny, sigue fallando con ruido de fondo." + WHISPER_NOTE),
+    AsrModel("w-small", "Whisper small", "360 MB", "Equilibrado",
+        "sherpa-onnx-whisper-small", "whisper",
+        "244 millones de parámetros. Buen equilibrio entre precisión y velocidad para francés; " +
+        "es el Whisper más grande que suele ir fluido en un móvil de gama media." + WHISPER_NOTE),
+    AsrModel("w-medium", "Whisper medium", "950 MB", "Preciso · lento",
+        "sherpa-onnx-whisper-medium", "whisper",
+        "769 millones de parámetros. Bastante más preciso que small, pero en un móvil suele ir con retraso." + WHISPER_NOTE),
+    AsrModel("w-turbo", "Whisper large-v3-turbo", "1 GB", "El más preciso · muy lento",
+        "sherpa-onnx-whisper-turbo", "whisper",
+        "809 millones de parámetros: el codificador de large-v3 con un decodificador reducido a 4 capas. " +
+        "La mejor precisión de Whisper, pero muy exigente para un móvil." + WHISPER_NOTE),
 )
+
+/** Métricas medidas en este móvil, guardadas por modelo. */
+class Stats(
+    var loads: Int = 0, var lastLoad: Double = 0.0,
+    var finals: Int = 0, var audio: Double = 0.0, var calc: Double = 0.0,
+    var best: Double = 0.0, var worst: Double = 0.0,
+    var drafts: Int = 0, var draftCalc: Double = 0.0, var lastUsed: Long = 0,
+) {
+    val rtf get() = if (audio > 0) calc / audio else 0.0
+    fun addFinal(a: Double, c: Double) {
+        val r = c / a; finals++; audio += a; calc += c
+        if (best == 0.0 || r < best) best = r; if (r > worst) worst = r
+    }
+    fun save() = listOf(loads, lastLoad, finals, audio, calc, best, worst, drafts, draftCalc, lastUsed).joinToString(";")
+    companion object {
+        fun load(s: String?): Stats {
+            val v = s?.split(";") ?: return Stats()
+            if (v.size < 10) return Stats()
+            return Stats(v[0].toInt(), v[1].toDouble(), v[2].toInt(), v[3].toDouble(), v[4].toDouble(),
+                v[5].toDouble(), v[6].toDouble(), v[7].toInt(), v[8].toDouble(), v[9].toLong())
+        }
+    }
+}
 
 const val VAD_URL = BASE + "silero_vad.onnx"
 

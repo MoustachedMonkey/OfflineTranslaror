@@ -91,7 +91,6 @@ class MainActivity : Activity() {
     private var loadedKey: String? = null
     private var listenJob: Job? = null
     private var downloading = false
-    private var speedText = ""
     private val finals = ConcurrentLinkedQueue<Pair<Int, FloatArray>>()
     private val partial = AtomicReference<Pair<Int, FloatArray>?>(null)
     private val lastFinal = AtomicInteger(0)
@@ -191,67 +190,150 @@ class MainActivity : Activity() {
         if (!listening) status.text = when {
             !isDownloaded(root, model()) -> "Descarga un modelo de voz en ⚙ (con wifi)"
             !translatorReady.containsAll(needed(mode())) -> "Falta el traductor: abre la app con wifi una vez"
-            else -> "Listo · ${model().label.substringBefore(" ·")} · sin internet"
+            else -> "Listo · ${model().name} · sin internet"
         }
         dialogRefresh?.invoke()
     }
 
     private fun needed(m: Mode) = if (m.src == "auto") setOf("fr>es", "en>es") else setOf("${m.src}>${m.tgt}")
 
+    // ---------- Métricas ----------
+    private fun stats(m: AsrModel) = Stats.load(prefs.getString("stats_" + m.id, null))
+    private fun saveStats(m: AsrModel, st: Stats) { prefs.edit().putString("stats_" + m.id, st.save()).apply() }
+    private fun x(v: Double) = "%.2f×".format(v)
+    private fun sec(v: Double) = "%.2f s".format(v)
+
     // ---------- Ajustes (modelos) ----------
+    private var dialogProgress: ProgressBar? = null
+    private val GREEN = Color.rgb(52, 168, 83)
+
+    private fun pill(t: String, color: Int) = TextView(this).apply {
+        text = t; textSize = 10f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD)
+        setPadding(dp(8), dp(3), dp(8), dp(3)); background = round(color, 10)
+    }
+
+    private fun bigButton(t: String, color: Int) = TextView(this).apply {
+        text = t; textSize = 15f; gravity = Gravity.CENTER; setTextColor(Color.WHITE)
+        setTypeface(null, Typeface.BOLD); setPadding(dp(8), dp(14), dp(8), dp(14)); background = round(color, 14)
+    }
+
     private fun openSettings() {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), dp(8)) }
+        var view = modelIdx
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(20), dp(18), dp(16)) }
         box.addView(TextView(this).apply {
-            text = "Modelo de voz"; textSize = 13f; setTextColor(DIM); setPadding(0, 0, 0, dp(6))
+            text = "Modelos de voz"; textSize = 22f; setTextColor(TEXT); setTypeface(null, Typeface.BOLD)
+        })
+        box.addView(TextView(this).apply {
+            text = "Toca uno para verlo, ⓘ para su información y métricas."; textSize = 13f; setTextColor(DIM)
+            setPadding(0, dp(4), 0, dp(12))
         })
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        box.addView(list)
-        val action = Button(this)
-        box.addView(action)
-        val st = TextView(this).apply { textSize = 13f; setTextColor(DIM); setPadding(0, dp(8), 0, 0) }
+        box.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000; visibility = View.GONE
+            progressTintList = android.content.res.ColorStateList.valueOf(ACCENT)
+        }
+        box.addView(progress, LinearLayout.LayoutParams(-1, dp(10)).apply { topMargin = dp(10) })
+        dialogProgress = progress
+        val st = TextView(this).apply { textSize = 13f; setTextColor(DIM); setPadding(0, dp(6), 0, dp(10)) }
         box.addView(st); dialogStatus = st
-        box.addView(TextView(this).apply {
-            textSize = 12f; setTextColor(DIM); setPadding(0, dp(14), 0, 0)
-            text = "Velocidad: por debajo de 0,5× el modelo va sobrado en este móvil; por encima de 1× se retrasa.\n\n" +
-                "Voz en francés sin internet: Ajustes de Android › Idioma › Salida de texto a voz › instala Français (France)."
-        })
+        val btnRow = LinearLayout(this)
+        val use = bigButton("", ACCENT); val act = bigButton("", CARD)
+        btnRow.addView(use, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
+        btnRow.addView(act, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(6) })
+        box.addView(btnRow)
+        val close = TextView(this).apply {
+            text = "Cerrar"; textSize = 15f; setTextColor(DIM); gravity = Gravity.CENTER; setPadding(0, dp(14), 0, 0)
+        }
+        box.addView(close)
 
-        var view = modelIdx  // modelo que estás mirando (no tiene por qué ser el que se usa)
-        val use = Button(this).apply { text = "Usar este modelo" }
-        box.addView(use, 2)
         lateinit var render: () -> Unit
         render = {
             list.removeAllViews()
             MODELS.forEachIndexed { i, m ->
-                val sel = i == view
-                val ok = isDownloaded(root, m)
-                val tags = listOfNotNull(if (i == modelIdx && ok) "★ En uso" else null, if (ok) "✓ Descargado" else "No descargado")
-                list.addView(TextView(this).apply {
-                    text = m.label + "\n" + tags.joinToString("   ")
-                    textSize = 15f; setTextColor(if (sel) TEXT else DIM)
-                    setPadding(dp(12), dp(10), dp(12), dp(10))
-                    background = if (sel) round(ACCENT, 12) else null
+                val ok = isDownloaded(root, m); val sel = i == view; val inUse = i == modelIdx && ok
+                val card = LinearLayout(this).apply {
+                    gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(12), dp(8), dp(12))
+                    background = GradientDrawable().apply {
+                        setColor(CARD); cornerRadius = dp(14).toFloat()
+                        if (sel) setStroke(dp(2), ACCENT)
+                    }
                     setOnClickListener { view = i; render() }
+                }
+                val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                left.addView(TextView(this).apply { text = m.name; textSize = 16f; setTextColor(TEXT); setTypeface(null, Typeface.BOLD) })
+                val sts = stats(m)
+                left.addView(TextView(this).apply {
+                    text = m.size + " · " + m.tag + if (sts.finals > 0) " · medido ${x(sts.rtf)}" else ""
+                    textSize = 12f; setTextColor(DIM); setPadding(0, dp(2), 0, dp(6))
                 })
+                val pills = LinearLayout(this)
+                if (inUse) pills.addView(pill("EN USO", ACCENT), LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
+                pills.addView(if (ok) pill("DESCARGADO", GREEN) else pill("NO DESCARGADO", Color.rgb(70, 70, 76)))
+                left.addView(pills)
+                card.addView(left, LinearLayout.LayoutParams(0, -2, 1f))
+                card.addView(TextView(this).apply {
+                    text = "ⓘ"; textSize = 24f; setTextColor(ACCENT); setPadding(dp(14), dp(6), dp(10), dp(6))
+                    setOnClickListener { showInfo(m) { render() } }
+                })
+                list.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
             }
-            val ok = isDownloaded(root, MODELS[view])
+            val m = MODELS[view]; val ok = isDownloaded(root, m)
             val idle = !downloading && listenJob == null
+            use.text = when { !ok -> "Usar"; view == modelIdx -> "★ En uso"; else -> "Usar este" }
+            use.alpha = if (idle && ok && view != modelIdx) 1f else 0.35f
             use.isEnabled = idle && ok && view != modelIdx
-            use.text = if (ok && view == modelIdx) "★ Este es el que se usa" else if (ok) "Usar este modelo" else "Descárgalo para poder usarlo"
-            action.text = if (ok) "Borrar este modelo" else "Descargar este modelo"
-            action.isEnabled = idle
-            if (!downloading) st.text = buildString {
-                if (speedText.isNotEmpty()) append("Última velocidad medida: $speedText\n")
-                append("Traductores listos: ${translatorReady.size}/3")
-            }
+            act.text = if (ok) "Borrar" else "⬇ Descargar"
+            act.setTextColor(if (ok) RED else Color.WHITE)
+            act.background = round(if (ok) CARD else GREEN, 14)
+            act.alpha = if (idle) 1f else 0.35f; act.isEnabled = idle
+            progress.visibility = if (downloading) View.VISIBLE else View.GONE
+            if (!downloading) st.text = "Traductores sin conexión: ${translatorReady.size}/3 listos"
         }
         use.setOnClickListener { modelIdx = view; refresh() }
-        action.setOnClickListener { downloadOrDelete(MODELS[view]) }
+        act.setOnClickListener {
+            val m = MODELS[view]
+            if (isDownloaded(root, m)) AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setMessage("¿Borrar ${m.name}? Tendrás que volver a descargarlo con wifi.")
+                .setPositiveButton("Borrar") { _, _ -> downloadOrDelete(m) }.setNegativeButton("Cancelar", null).show()
+            else downloadOrDelete(m)
+        }
         dialogRefresh = render; render()
+        val d = AlertDialog.Builder(this).setView(box)
+            .setOnDismissListener { dialogRefresh = null; dialogStatus = null; dialogProgress = null }
+            .create()
+        close.setOnClickListener { d.dismiss() }
+        d.show()
+        d.window?.setBackgroundDrawable(round(BG, 24))
+        d.window?.setLayout((resources.displayMetrics.widthPixels * 0.94).toInt(), (resources.displayMetrics.heightPixels * 0.85).toInt())
+    }
+
+    private fun showInfo(m: AsrModel, after: () -> Unit) {
+        val s = stats(m)
+        val metrics = if (s.finals == 0 && s.loads == 0) "Aún no hay métricas: usa este modelo un rato para medirlo."
+        else buildString {
+            append("Velocidad media: ${x(s.rtf)}  ")
+            append(when { s.rtf == 0.0 -> ""; s.rtf < 0.3 -> "(va sobrado)"; s.rtf < 0.7 -> "(va bien)"; s.rtf < 1 -> "(justo)"; else -> "(se retrasa)" })
+            append("\nMejor / peor trozo: ${x(s.best)} / ${x(s.worst)}")
+            append("\nFrases procesadas: ${s.finals} (${"%.0f".format(s.audio)} s de audio)")
+            append("\nCálculo total: ${sec(s.calc)}")
+            if (s.drafts > 0) append("\nBorradores en directo: ${s.drafts}, ${sec(s.draftCalc / s.drafts)} de media cada uno")
+            append("\nTiempo de carga: ${sec(s.lastLoad)} (cargado ${s.loads} veces)")
+            if (s.lastUsed > 0) append("\nÚltimo uso: " + java.text.DateFormat.getDateTimeInstance().format(java.util.Date(s.lastUsed)))
+            append("\n\nLa velocidad es tiempo de cálculo ÷ duración del audio: 0,10× = tarda 1 s por cada 10 s de voz.")
+        }
+        val tv = TextView(this).apply {
+            textSize = 14f; setTextColor(TEXT); setPadding(dp(22), dp(10), dp(22), dp(10))
+            val sb = SpannableStringBuilder()
+            fun head(h: String) { val a = sb.length; sb.append(h).append("\n"); sb.setSpan(ForegroundColorSpan(ACCENT), a, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
+            head("${m.size} · ${m.tag}"); sb.append(m.info).append("\n\n")
+            head("Métricas en tu móvil"); sb.append(metrics)
+            text = sb
+        }
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Ajustes").setView(ScrollView(this).apply { addView(box) })
+            .setTitle(m.name).setView(ScrollView(this).apply { addView(tv) })
             .setPositiveButton("Cerrar", null)
-            .setOnDismissListener { dialogRefresh = null; dialogStatus = null }
+            .setNeutralButton("Reiniciar métricas") { _, _ -> prefs.edit().remove("stats_" + m.id).apply(); after() }
             .show()
     }
 
@@ -260,7 +342,7 @@ class MainActivity : Activity() {
             if (loadedKey?.startsWith(m.id + "/") == true) { recognizer?.release(); recognizer = null; loadedKey = null }
             modelDir(root, m).deleteRecursively(); refresh(); return
         }
-        downloading = true; refresh()
+        downloading = true; dialogProgress?.isIndeterminate = false; dialogProgress?.progress = 0; refresh()
         scope.launch {
             val say = { t: String -> scope.launch { dialogStatus?.text = t; status.text = t } }
             try {
@@ -268,8 +350,10 @@ class MainActivity : Activity() {
                     if (!vadFile.exists()) download(VAD_URL, vadFile) { _, _ -> }
                     val arc = File(root, m.archive + ".tar.bz2")
                     download("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${m.archive}.tar.bz2", arc) { d, t ->
-                        say("Descargando ${d / 1_000_000} de ${if (t > 0) t / 1_000_000 else "?"} MB…")
+                        say("Descargando ${m.name}: ${d / 1_000_000} de ${if (t > 0) t / 1_000_000 else "?"} MB…")
+                        if (t > 0) scope.launch { dialogProgress?.progress = (d * 1000 / t).toInt() }
                     }
+                    scope.launch { dialogProgress?.isIndeterminate = true }
                     say("Descomprimiendo… (un par de minutos)")
                     extractTarBz2(arc, root); arc.delete()
                     File(modelDir(root, m), ".ok").createNewFile()
@@ -301,13 +385,20 @@ class MainActivity : Activity() {
         var audio = 0.0; var calc = 0.0
         val job = scope.launch {
             refresh()
-            status.text = "Cargando modelo…"
+            status.text = "Cargando ${m.name}…"
+            val st = stats(m); st.lastUsed = System.currentTimeMillis()
+            val tl = System.nanoTime()
             val rec = withContext(Dispatchers.Default) {
                 val key = m.id + "/" + md.asr
-                if (loadedKey != key) { recognizer?.release(); recognizer = buildRecognizer(root, m, 4, md.asr); loadedKey = key }
+                if (loadedKey != key) {
+                    recognizer?.release(); recognizer = buildRecognizer(root, m, 4, md.asr); loadedKey = key
+                    st.loads++; st.lastLoad = (System.nanoTime() - tl) / 1e9
+                }
                 recognizer!!
             }
-            status.text = "Escuchando…"
+            saveStats(m, st)
+            status.text = "Escuchando con ${m.name}…"
+            var last = ""
             val wake = Channel<Unit>(Channel.CONFLATED)
             fun decode(samples: FloatArray): String {
                 val st = rec.createStream(); st.acceptWaveform(samples, 16000); rec.decode(st)
@@ -322,22 +413,28 @@ class MainActivity : Activity() {
                     }
                     if (f != null) {
                         val a = System.nanoTime(); val text = decode(f.second)
-                        calc += (System.nanoTime() - a) / 1e9; audio += f.second.size / 16000.0
+                        val c = (System.nanoTime() - a) / 1e9; val au = f.second.size / 16000.0
+                        calc += c; audio += au
                         lastFinal.set(f.first)
                         withContext(Dispatchers.Main) {
-                            speedText = "%.2f×".format(calc / audio); onFinal(text, md)
+                            st.addFinal(au, c); saveStats(m, st)
+                            last = "último ${"%.1f".format(au)} s → ${sec(c)}"
+                            status.text = "${m.name} · velocidad ${x(calc / audio)} · $last"
+                            onFinal(text, md)
                         }
                         continue
                     }
                     val p = partial.getAndSet(null) ?: break
                     if (p.first <= lastFinal.get()) continue
-                    val text = decode(p.second)
+                    val a2 = System.nanoTime(); val text = decode(p.second)
+                    val c2 = (System.nanoTime() - a2) / 1e9
+                    withContext(Dispatchers.Main) { st.drafts++; st.draftCalc += c2 }
                     withContext(Dispatchers.Main) { if (p.first > lastFinal.get()) onPartial(text, md) }
                 }
             }
             withContext(Dispatchers.IO) { capture { wake.trySend(Unit) } }
             wake.trySend(Unit); delay(300); wake.close(); worker.join()
-            closePara(md)
+            closePara(md); saveStats(m, st)
         }
         listenJob = job
         job.invokeOnCompletion { scope.launch { if (listenJob === job) listenJob = null; refresh() } }
