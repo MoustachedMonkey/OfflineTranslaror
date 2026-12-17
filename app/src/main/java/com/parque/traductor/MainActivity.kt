@@ -20,9 +20,6 @@ import android.speech.tts.TextToSpeech
 import com.google.mlkit.nl.languageid.LanguageIdentification
 import java.util.Locale
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
-import android.speech.tts.TextToSpeech
-import com.google.mlkit.nl.languageid.LanguageIdentification
-import java.util.Locale
 import com.k2fsa.sherpa.onnx.Vad
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
