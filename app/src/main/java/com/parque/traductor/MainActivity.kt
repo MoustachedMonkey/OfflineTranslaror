@@ -2,43 +2,58 @@ package com.parque.traductor
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Bundle
+import android.speech.tts.TextToSpeech
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.*
 import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.nl.languageid.LanguageIdentification
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.TranslatorOptions
-import android.speech.tts.TextToSpeech
-import com.google.mlkit.nl.languageid.LanguageIdentification
-import java.util.Locale
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
-import com.k2fsa.sherpa.onnx.Vad
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import java.io.File
+import java.util.Locale
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+// Colores
+private val BG = Color.rgb(18, 18, 20)
+private val CARD = Color.rgb(32, 32, 36)
+private val ACCENT = Color.rgb(66, 133, 244)
+private val RED = Color.rgb(234, 67, 53)
+private val TEXT = Color.WHITE
+private val DIM = Color.rgb(150, 150, 158)
 
 class MainActivity : Activity() {
+    data class Mode(val chip: String, val desc: String, val asr: String, val src: String, val tgt: String, val speak: Boolean)
+    private val modes = listOf(
+        Mode("Francés", "Escucha francés y lo traduce al español", "fr", "fr", "es", false),
+        Mode("Inglés", "Escucha inglés y lo traduce al español", "en", "en", "es", false),
+        Mode("Auto", "Detecta francés o inglés y lo traduce al español", "", "auto", "es", false),
+        Mode("Hablo yo", "Hablas en español y lo dice en francés", "es", "es", "fr", true),
+    )
+
     private val scope = MainScope()
+    private val prefs by lazy { getSharedPreferences("cfg", MODE_PRIVATE) }
     private val root by lazy { File(filesDir, "models").apply { mkdirs() } }
     private val vadFile by lazy { File(root, "silero_vad.onnx") }
-    /** Modos: idioma para el reconocimiento ("" = Whisper detecta), origen ("auto" = detectar), destino */
-    data class Mode(val label: String, val asr: String, val src: String, val tgt: String, val speak: Boolean)
-    private val modes = listOf(
-        Mode("Oigo francés → español", "fr", "fr", "es", false),
-        Mode("Oigo inglés → español", "en", "en", "es", false),
-        Mode("Automático (francés o inglés) → español", "", "auto", "es", false),
-        Mode("Yo hablo español → francés (con voz)", "es", "es", "fr", true),
-    )
-    private fun client(src: String, tgt: String) = Translation.getClient(TranslatorOptions.Builder()
-        .setSourceLanguage(src).setTargetLanguage(tgt).build())
+
+    private fun client(s: String, t: String) = Translation.getClient(
+        TranslatorOptions.Builder().setSourceLanguage(s).setTargetLanguage(t).build())
     private val translators = mapOf(
         "fr>es" to client(TranslateLanguage.FRENCH, TranslateLanguage.SPANISH),
         "en>es" to client(TranslateLanguage.ENGLISH, TranslateLanguage.SPANISH),
@@ -47,205 +62,349 @@ class MainActivity : Activity() {
     private val translatorReady = mutableSetOf<String>()
     private val langId by lazy { LanguageIdentification.getClient() }
     private var tts: TextToSpeech? = null
-    private lateinit var langSpinner: Spinner
-    private fun mode() = modes[langSpinner.selectedItemPosition]
 
-    private lateinit var spinner: Spinner
-    private lateinit var btnDownload: Button
-    private lateinit var btnStart: Button
-    private lateinit var status: TextView
-    private lateinit var stats: TextView
-    private lateinit var esNow: TextView
-    private lateinit var frNow: TextView
+    private var modeIdx: Int
+        get() = prefs.getInt("mode", 0)
+        set(v) { prefs.edit().putInt("mode", v).apply() }
+    private var modelIdx: Int
+        get() = prefs.getInt("model", 0)
+        set(v) { prefs.edit().putInt("model", v).apply() }
+    private fun mode() = modes[modeIdx]
+    private fun model() = MODELS[modelIdx]
+
+    // Vistas
+    private lateinit var chips: List<TextView>
+    private lateinit var modeDesc: TextView
+    private lateinit var liveOut: TextView
+    private lateinit var liveIn: TextView
     private lateinit var history: LinearLayout
+    private lateinit var mic: TextView
+    private lateinit var status: TextView
+    private var dialogStatus: TextView? = null
+    private var dialogRefresh: (() -> Unit)? = null
 
+    // Reconocimiento
     private var recognizer: OfflineRecognizer? = null
-    private var loadedId: String? = null
+    private var loadedKey: String? = null
     private var listenJob: Job? = null
-    private var totalAudio = 0.0
-    private var totalDecode = 0.0
+    private var downloading = false
+    private var speedText = ""
+    private val finals = ConcurrentLinkedQueue<Pair<Int, FloatArray>>()
+    private val partial = AtomicReference<Pair<Int, FloatArray>?>(null)
+    private val lastFinal = AtomicInteger(0)
+    private var shownPartial = 0
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun round(color: Int, radius: Int) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
 
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
+        window.statusBarColor = BG; window.navigationBarColor = BG
         buildUi()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
         tts = TextToSpeech(this) { if (it == TextToSpeech.SUCCESS) tts?.language = Locale.FRENCH }
-        translators.forEach { (code, t) ->
+        translators.forEach { (k, t) ->
             t.downloadModelIfNeeded(DownloadConditions.Builder().build())
-                .addOnSuccessListener { translatorReady += code; refresh() }
-                .addOnFailureListener { status.text = "Traductor ${code.uppercase()} no descargado (necesita internet la 1ª vez)" }
+                .addOnSuccessListener { translatorReady += k; refresh() }
         }
         refresh()
     }
 
+    // ---------- Interfaz ----------
     private fun buildUi() {
-        val pad = (16 * resources.displayMetrics.density).toInt()
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
-        spinner = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, MODELS.map { it.label })
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(p: AdapterView<*>?, v: View?, i: Int, id: Long) = refresh()
-                override fun onNothingSelected(p: AdapterView<*>?) {}
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setBackgroundColor(BG)
+            setPadding(dp(16), dp(28), dp(16), dp(16))
+        }
+        // Cabecera
+        val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        header.addView(TextView(this).apply {
+            text = "Traductor"; textSize = 24f; setTextColor(TEXT); setTypeface(null, Typeface.BOLD)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(TextView(this).apply {
+            text = "⚙"; textSize = 26f; setTextColor(DIM); setPadding(dp(12), dp(4), dp(4), dp(4))
+            setOnClickListener { openSettings() }
+        })
+        col.addView(header)
+
+        // Selector de modo
+        val chipRow = LinearLayout(this).apply { setPadding(0, dp(16), 0, dp(6)) }
+        chips = modes.mapIndexed { i, m ->
+            TextView(this).apply {
+                text = m.chip; textSize = 15f; gravity = Gravity.CENTER
+                setPadding(0, dp(10), 0, dp(10))
+                setOnClickListener { if (listenJob == null) { modeIdx = i; refresh() } }
+            }.also {
+                chipRow.addView(it, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
             }
         }
-        langSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, modes.map { it.label })
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(p: AdapterView<*>?, v: View?, i: Int, id: Long) = refresh()
-                override fun onNothingSelected(p: AdapterView<*>?) {}
-            }
+        col.addView(chipRow)
+        modeDesc = TextView(this).apply { textSize = 13f; setTextColor(DIM); setPadding(dp(4), 0, 0, dp(12)) }
+        col.addView(modeDesc)
+
+        // Tarjeta en directo
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; background = round(CARD, 20)
+            setPadding(dp(18), dp(18), dp(18), dp(18)); minimumHeight = dp(170)
         }
-        val row = LinearLayout(this)
-        btnDownload = Button(this).apply { setOnClickListener { downloadOrDelete() } }
-        btnStart = Button(this).apply { text = "▶ Escuchar"; setOnClickListener { toggle() } }
-        row.addView(btnDownload, LinearLayout.LayoutParams(0, -2, 1f))
-        row.addView(btnStart, LinearLayout.LayoutParams(0, -2, 1f))
-        status = TextView(this).apply { textSize = 13f }
-        stats = TextView(this).apply { textSize = 13f; setTextColor(Color.rgb(120, 200, 255)) }
-        esNow = TextView(this).apply { textSize = 30f; setTypeface(null, Typeface.BOLD); setTextColor(Color.WHITE) }
-        frNow = TextView(this).apply { textSize = 16f; setTextColor(Color.GRAY) }
-        history = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val scroll = ScrollView(this).apply { addView(history) }
-        listOf(langSpinner, spinner, row, status, stats).forEach { col.addView(it) }
-        col.addView(View(this), LinearLayout.LayoutParams(-1, pad))
-        col.addView(esNow); col.addView(frNow)
-        col.addView(TextView(this).apply { text = "\nHistorial"; textSize = 13f; gravity = Gravity.START })
-        col.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        liveOut = TextView(this).apply { textSize = 28f; setTextColor(TEXT); setTypeface(null, Typeface.BOLD) }
+        liveIn = TextView(this).apply { textSize = 15f; setTextColor(DIM); setPadding(0, dp(8), 0, 0) }
+        card.addView(liveOut); card.addView(liveIn)
+        col.addView(card)
+
+        // Historial
+        history = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4), dp(8), dp(4), 0) }
+        col.addView(ScrollView(this).apply { addView(history) }, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        // Botón de micro
+        mic = TextView(this).apply {
+            text = "🎤"; textSize = 34f; gravity = Gravity.CENTER
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(ACCENT) }
+            setOnClickListener { toggle() }
+        }
+        val micWrap = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(0, dp(10), 0, 0) }
+        micWrap.addView(mic, LinearLayout.LayoutParams(dp(84), dp(84)))
+        col.addView(micWrap)
+        status = TextView(this).apply { textSize = 13f; setTextColor(DIM); gravity = Gravity.CENTER; setPadding(0, dp(8), 0, 0) }
+        col.addView(status)
         setContentView(col)
     }
 
-    private fun current() = MODELS[spinner.selectedItemPosition]
-
     private fun refresh() {
-        val m = current()
-        val ok = isDownloaded(root, m)
-        btnDownload.text = if (ok) "🗑 Borrar modelo" else "⬇ Descargar"
-        btnStart.isEnabled = ok && vadFile.exists()
-        if (listenJob == null) status.text = buildString {
-            append(if (ok) "Modelo listo (offline)." else "Descarga el modelo con wifi antes del viaje.")
-            val need = needed(mode())
-            append(if (translatorReady.containsAll(need)) "  Traductor listo." else "  Traductor pendiente (abre con wifi).")
+        chips.forEachIndexed { i, c ->
+            val on = i == modeIdx
+            c.background = round(if (on) ACCENT else CARD, 18)
+            c.setTextColor(if (on) Color.WHITE else DIM)
+            c.alpha = if (listenJob != null && !on) 0.4f else 1f
         }
+        modeDesc.text = mode().desc
+        val listening = listenJob != null
+        (mic.background as GradientDrawable).setColor(if (listening) RED else ACCENT)
+        mic.text = if (listening) "■" else "🎤"
+        if (!listening && liveOut.text.isEmpty()) {
+            liveOut.text = ""; liveIn.text = "Pulsa el micrófono y acerca el móvil a quien hable."
+        }
+        if (!listening) status.text = when {
+            !isDownloaded(root, model()) -> "Descarga un modelo de voz en ⚙ (con wifi)"
+            !translatorReady.containsAll(needed(mode())) -> "Falta el traductor: abre la app con wifi una vez"
+            else -> "Listo · funciona sin internet"
+        }
+        dialogRefresh?.invoke()
     }
 
-    private fun needed(md: Mode) = if (md.src == "auto") setOf("fr>es", "en>es") else setOf("${md.src}>${md.tgt}")
+    private fun needed(m: Mode) = if (m.src == "auto") setOf("fr>es", "en>es") else setOf("${m.src}>${m.tgt}")
+
+    // ---------- Ajustes (modelos) ----------
+    private fun openSettings() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), dp(8)) }
+        box.addView(TextView(this).apply {
+            text = "Modelo de voz"; textSize = 13f; setTextColor(DIM); setPadding(0, 0, 0, dp(6))
+        })
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(list)
+        val action = Button(this)
+        box.addView(action)
+        val st = TextView(this).apply { textSize = 13f; setTextColor(DIM); setPadding(0, dp(8), 0, 0) }
+        box.addView(st); dialogStatus = st
+        box.addView(TextView(this).apply {
+            textSize = 12f; setTextColor(DIM); setPadding(0, dp(14), 0, 0)
+            text = "Velocidad: por debajo de 0,5× el modelo va sobrado en este móvil; por encima de 1× se retrasa.\n\n" +
+                "Voz en francés sin internet: Ajustes de Android › Idioma › Salida de texto a voz › instala Français (France)."
+        })
+
+        val render = {
+            list.removeAllViews()
+            MODELS.forEachIndexed { i, m ->
+                val sel = i == modelIdx
+                val ok = isDownloaded(root, m)
+                list.addView(TextView(this).apply {
+                    text = (if (sel) "●  " else "○  ") + m.label + if (ok) "\n     ✓ Descargado" else ""
+                    textSize = 15f; setTextColor(if (sel) TEXT else DIM)
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                    background = if (sel) round(CARD, 12) else null
+                    setOnClickListener { if (!downloading && listenJob == null) { modelIdx = i; refresh() } }
+                })
+            }
+            val ok = isDownloaded(root, model())
+            action.text = if (ok) "Borrar este modelo" else "Descargar este modelo"
+            action.isEnabled = !downloading && listenJob == null
+            if (!downloading) st.text = buildString {
+                if (speedText.isNotEmpty()) append("Última velocidad medida: $speedText\n")
+                append("Traductores listos: ${translatorReady.size}/3")
+            }
+        }
+        action.setOnClickListener { downloadOrDelete() }
+        dialogRefresh = render; render()
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Ajustes").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Cerrar", null)
+            .setOnDismissListener { dialogRefresh = null; dialogStatus = null }
+            .show()
+    }
 
     private fun downloadOrDelete() {
-        val m = current()
+        val m = model()
         if (isDownloaded(root, m)) {
-            if (loadedId?.startsWith(m.id + "/") == true) { recognizer?.release(); recognizer = null; loadedId = null }
+            if (loadedKey?.startsWith(m.id + "/") == true) { recognizer?.release(); recognizer = null; loadedKey = null }
             modelDir(root, m).deleteRecursively(); refresh(); return
         }
-        btnDownload.isEnabled = false; spinner.isEnabled = false
+        downloading = true; refresh()
         scope.launch {
+            val say = { t: String -> scope.launch { dialogStatus?.text = t; status.text = t } }
             try {
                 withContext(Dispatchers.IO) {
                     if (!vadFile.exists()) download(VAD_URL, vadFile) { _, _ -> }
                     val arc = File(root, m.archive + ".tar.bz2")
                     download("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${m.archive}.tar.bz2", arc) { d, t ->
-                        scope.launch { status.text = "Descargando ${d / 1_000_000} / ${if (t > 0) t / 1_000_000 else "?"} MB" }
+                        say("Descargando ${d / 1_000_000} de ${if (t > 0) t / 1_000_000 else "?"} MB…")
                     }
-                    scope.launch { status.text = "Descomprimiendo… (puede tardar un par de minutos)" }
+                    say("Descomprimiendo… (un par de minutos)")
                     extractTarBz2(arc, root); arc.delete()
                     File(modelDir(root, m), ".ok").createNewFile()
                 }
-            } catch (e: Exception) { status.text = "Error: ${e.message}" }
-            btnDownload.isEnabled = true; spinner.isEnabled = true; refresh()
+            } catch (e: Exception) { say("Error: ${e.message}") }
+            downloading = false; refresh()
         }
     }
 
-    private fun toggle() { if (listenJob != null) stop() else start() }
-
-    private fun stop() {
-        listenJob?.cancel(); listenJob = null
-        btnStart.text = "▶ Escuchar"; spinner.isEnabled = true; langSpinner.isEnabled = true; btnDownload.isEnabled = true; refresh()
+    // ---------- Escucha ----------
+    private fun toggle() {
+        if (listenJob != null) { listenJob?.cancel(); listenJob = null; refresh(); return }
+        if (!isDownloaded(root, model()) || !vadFile.exists()) { openSettings(); return }
+        start()
     }
 
     private fun start() {
-        val m = current(); val md = mode(); val lg = md.asr
-        btnStart.text = "■ Parar"; spinner.isEnabled = false; langSpinner.isEnabled = false; btnDownload.isEnabled = false
-        totalAudio = 0.0; totalDecode = 0.0; stats.text = ""
-        listenJob = scope.launch {
-            status.text = "Cargando ${m.label}…"
-            val t0 = System.nanoTime()
+        val m = model(); val md = mode()
+        finals.clear(); partial.set(null); lastFinal.set(0); shownPartial = 0
+        liveOut.text = ""; liveIn.text = ""
+        var audio = 0.0; var calc = 0.0
+        val job = scope.launch {
+            refresh()
+            status.text = "Cargando modelo…"
             val rec = withContext(Dispatchers.Default) {
-                val key = m.id + "/" + lg  // Whisper fija el idioma al cargar
-                if (loadedId != key) { recognizer?.release(); recognizer = buildRecognizer(root, m, 4, lg); loadedId = key }
+                val key = m.id + "/" + md.asr
+                if (loadedKey != key) { recognizer?.release(); recognizer = buildRecognizer(root, m, 4, md.asr); loadedKey = key }
                 recognizer!!
             }
-            status.text = "Escuchando con ${m.label} (cargado en ${"%.1f".format((System.nanoTime() - t0) / 1e9)} s)"
-            val segments = Channel<FloatArray>(Channel.UNLIMITED)
-            val decoder = launch(Dispatchers.Default) {
-                for (seg in segments) {
-                    val a = System.nanoTime()
-                    val st = rec.createStream()
-                    st.acceptWaveform(seg, 16000)
-                    rec.decode(st)
-                    val text = rec.getResult(st).text.trim()
-                    st.release()
-                    val dec = (System.nanoTime() - a) / 1e9
-                    val dur = seg.size / 16000.0
-                    withContext(Dispatchers.Main) { onText(text, dur, dec, md) }
+            status.text = "Escuchando…"
+            val wake = Channel<Unit>(Channel.CONFLATED)
+            fun decode(samples: FloatArray): String {
+                val st = rec.createStream(); st.acceptWaveform(samples, 16000); rec.decode(st)
+                val t = rec.getResult(st).text.trim(); st.release(); return t
+            }
+            // Trabajador: primero frases cerradas, luego el borrador más reciente
+            val worker = launch(Dispatchers.Default) {
+                for (w in wake) while (isActive) {
+                    val f = finals.poll()
+                    if (f != null) {
+                        val a = System.nanoTime(); val text = decode(f.second)
+                        calc += (System.nanoTime() - a) / 1e9; audio += f.second.size / 16000.0
+                        lastFinal.set(f.first)
+                        withContext(Dispatchers.Main) {
+                            speedText = "%.2f×".format(calc / audio); onText(f.first, text, true, md)
+                        }
+                        continue
+                    }
+                    val p = partial.getAndSet(null) ?: break
+                    if (p.first <= lastFinal.get()) continue
+                    val text = decode(p.second)
+                    withContext(Dispatchers.Main) { onText(p.first, text, false, md) }
                 }
             }
-            withContext(Dispatchers.IO) { capture(segments) }
-            segments.close(); decoder.join()
+            withContext(Dispatchers.IO) { capture { wake.trySend(Unit) } }
+            wake.trySend(Unit); delay(300); wake.close(); worker.join()
         }
+        listenJob = job
+        job.invokeOnCompletion { scope.launch { if (listenJob === job) listenJob = null; refresh() } }
     }
 
-    /** Captura el micro y corta frases con el VAD (máx. 6 s por trozo para no ir con retraso). */
-    private suspend fun capture(out: Channel<FloatArray>) {
-        val vad: Vad = buildVad(vadFile, 6f)
+    /** Micro → VAD. Mientras alguien habla, cada 0,5 s manda un borrador; al cerrar la frase, la versión final. */
+    private suspend fun capture(wake: () -> Unit) {
+        val vad = buildVad(vadFile, 8f)
         val minBuf = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         @Suppress("MissingPermission")
         val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
             AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, 16000))
         val pcm = ShortArray(512)
+        val pre = ArrayDeque<FloatArray>()      // ~0,4 s de audio previo
+        val cur = ArrayList<FloatArray>()        // frase en curso
+        var curLen = 0; var sinceDraft = 0; var utt = 1; var active = false
+        fun snapshot(): FloatArray {
+            val out = FloatArray(curLen); var o = 0
+            for (c in cur) { c.copyInto(out, o); o += c.size }; return out
+        }
         rec.startRecording()
         try {
             while (currentCoroutineContext().isActive) {
                 val n = rec.read(pcm, 0, pcm.size)
                 if (n <= 0) continue
-                vad.acceptWaveform(FloatArray(n) { pcm[it] / 32768f })
-                while (!vad.empty()) { out.trySend(vad.front().samples); vad.pop() }
+                val f = FloatArray(n) { pcm[it] / 32768f }
+                vad.acceptWaveform(f)
+                val speaking = vad.isSpeechDetected()
+                if (speaking && !active) {
+                    active = true; cur.clear(); curLen = 0; sinceDraft = 0
+                    pre.forEach { cur += it; curLen += it.size }
+                }
+                if (active) { cur += f; curLen += f.size; sinceDraft += f.size }
+                pre.addLast(f); if (pre.size > 12) pre.removeFirst()
+                var emitted = false
+                while (!vad.empty()) { finals.add(utt to vad.front().samples); vad.pop(); utt++; emitted = true }
+                if (emitted) { active = false; cur.clear(); curLen = 0; wake() }
+                else if (active && sinceDraft >= 8000 && curLen >= 8000) {
+                    sinceDraft = 0; partial.set(utt to snapshot()); wake()
+                }
             }
         } finally {
             rec.stop(); rec.release()
-            vad.flush(); while (!vad.empty()) { out.trySend(vad.front().samples); vad.pop() }
-            vad.release()
+            vad.flush(); while (!vad.empty()) { finals.add(utt to vad.front().samples); vad.pop(); utt++ }
+            wake(); vad.release()
         }
     }
 
-    private fun onText(fr: String, dur: Double, dec: Double, md: Mode) {
-        totalAudio += dur; totalDecode += dec
-        stats.text = "Último trozo: ${"%.1f".format(dur)} s de audio → ${"%.2f".format(dec)} s de cálculo  ·  " +
-            "Velocidad media: ${"%.2f".format(totalDecode / totalAudio)}× (menos de 0,5 = va sobrado)"
-        if (fr.isEmpty()) return
-        frNow.text = fr
-        val add = { out: String, src: String ->
-            esNow.text = out
-            history.addView(TextView(this).apply {
-                text = "$out\n   ↳ [${src.uppercase()}] $fr"; textSize = 15f; setPadding(0, 12, 0, 12)
-            }, 0)
-            if (md.speak) tts?.speak(out, TextToSpeech.QUEUE_ADD, null, null)
+    // ---------- Traducción y pantalla ----------
+    private fun onText(utt: Int, src: String, final: Boolean, md: Mode) {
+        if (src.isEmpty()) return
+        if (!final && utt < shownPartial) return
+        shownPartial = maxOf(shownPartial, utt)
+        val show = { out: String ->
+            if (utt >= shownPartial) {
+                liveOut.text = out; liveIn.text = src
+                liveOut.setTextColor(if (final) TEXT else Color.rgb(200, 200, 210))
+            }
+            if (final) {
+                addHistory(out, src)
+                if (md.speak) tts?.speak(out, TextToSpeech.QUEUE_ADD, null, null)
+            }
         }
-        val translate = { src: String ->
-            val key = "$src>${md.tgt}"
+        val translate = { lang: String ->
+            val key = "$lang>${md.tgt}"
             when {
-                src == md.tgt -> add(fr, src)  // ya está en el idioma destino
-                key in translatorReady -> translators.getValue(key).translate(fr)
-                    .addOnSuccessListener { add(it, src) }.addOnFailureListener { add("(sin traducción) $fr", src) }
-                else -> add("(traductor no listo) $fr", src)
+                lang == md.tgt -> show(src)
+                key in translatorReady -> translators.getValue(key).translate(src)
+                    .addOnSuccessListener { show(it) }.addOnFailureListener { show(src) }
+                else -> show(src)
             }
         }
         if (md.src != "auto") translate(md.src)
-        else langId.identifyLanguage(fr)
-            .addOnSuccessListener { code -> translate(if (code == "en" || code == "es") code else "fr") }
+        else langId.identifyLanguage(src)
+            .addOnSuccessListener { c -> translate(if (c == "en" || c == "es") c else "fr") }
             .addOnFailureListener { translate("fr") }
     }
 
+    private fun addHistory(out: String, src: String) {
+        val item = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(10), 0, dp(10)) }
+        item.addView(TextView(this).apply { text = out; textSize = 17f; setTextColor(Color.rgb(225, 225, 230)) })
+        item.addView(TextView(this).apply { text = src; textSize = 13f; setTextColor(DIM); setPadding(0, dp(2), 0, 0) })
+        history.addView(item, 0)
+        history.addView(View(this).apply { setBackgroundColor(CARD) }, 1, ViewGroup.LayoutParams(-1, dp(1)))
+        while (history.childCount > 60) history.removeViewAt(history.childCount - 1)
+    }
+
     override fun onDestroy() {
-        listenJob?.cancel(); scope.cancel(); recognizer?.release(); translators.values.forEach { it.close() }; langId.close(); tts?.shutdown(); super.onDestroy()
+        listenJob?.cancel(); scope.cancel(); recognizer?.release()
+        translators.values.forEach { it.close() }; langId.close(); tts?.shutdown()
+        super.onDestroy()
     }
 }

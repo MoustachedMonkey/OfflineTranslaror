@@ -1,7 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <uses-permission android:name="android.permission.INTERNET"/>
-    <application android:label="Traductor Parque" android:theme="@android:style/Theme.DeviceDefault"
+    <application android:label="Traductor" android:theme="@android:style/Theme.Material.NoActionBar"
         android:largeHeap="true" android:extractNativeLibs="true">
         <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait"
             android:keepScreenOn="true">
