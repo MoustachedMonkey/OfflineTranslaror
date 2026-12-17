@@ -81,6 +81,8 @@ class MainActivity : Activity() {
     private lateinit var modeDesc: TextView
     private lateinit var liveOut: TextView
     private lateinit var liveIn: TextView
+    private lateinit var outScroll: ScrollView
+    private lateinit var inScroll: ScrollView
     private lateinit var history: LinearLayout
     private lateinit var mic: TextView
     private lateinit var status: TextView
@@ -153,12 +155,18 @@ class MainActivity : Activity() {
         // Tarjeta en directo
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; background = round(CARD, 20)
-            setPadding(dp(18), dp(18), dp(18), dp(18)); minimumHeight = dp(170)
+            setPadding(dp(18), dp(14), dp(18), dp(14))
         }
+        // Cada texto en su zona con desplazamiento: cuando no cabe, sube y se ve siempre lo último
         liveOut = TextView(this).apply { textSize = 28f; setTextColor(TEXT); setTypeface(null, Typeface.BOLD) }
-        liveIn = TextView(this).apply { textSize = 15f; setTextColor(DIM); setPadding(0, dp(8), 0, 0) }
-        card.addView(liveOut); card.addView(liveIn)
-        col.addView(card)
+        liveIn = TextView(this).apply { textSize = 15f; setTextColor(DIM) }
+        outScroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(liveOut) }
+        inScroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(liveIn) }
+        card.addView(outScroll, LinearLayout.LayoutParams(-1, 0, 3f))
+        card.addView(View(this).apply { setBackgroundColor(Color.rgb(50, 50, 56)) },
+            LinearLayout.LayoutParams(-1, dp(1)).apply { topMargin = dp(8); bottomMargin = dp(8) })
+        card.addView(inScroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        col.addView(card, LinearLayout.LayoutParams(-1, 0, 1.4f))
 
         // Historial
         history = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4), dp(8), dp(4), 0) }
@@ -641,6 +649,13 @@ class MainActivity : Activity() {
             srcSb.setSpan(ForegroundColorSpan(Color.rgb(95, 95, 102)), st, srcSb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         liveIn.text = srcSb
+        toBottom()
+    }
+
+    /** Lleva cada zona al final para que se vea siempre lo más reciente. */
+    private fun toBottom() {
+        outScroll.post { outScroll.smoothScrollTo(0, maxOf(0, liveOut.height - outScroll.height)) }
+        inScroll.post { inScroll.smoothScrollTo(0, maxOf(0, liveIn.height - inScroll.height)) }
     }
 
     private fun addHistory(out: String, src: String) {
