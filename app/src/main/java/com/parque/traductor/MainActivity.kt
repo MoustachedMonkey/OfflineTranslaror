@@ -188,7 +188,7 @@ class MainActivity : Activity() {
         if (!listening) status.text = when {
             !isDownloaded(root, model()) -> "Descarga un modelo de voz en ⚙ (con wifi)"
             !translatorReady.containsAll(needed(mode())) -> "Falta el traductor: abre la app con wifi una vez"
-            else -> "Listo · funciona sin internet"
+            else -> "Listo · ${model().label.substringBefore(" ·")} · sin internet"
         }
         dialogRefresh?.invoke()
     }
@@ -213,28 +213,37 @@ class MainActivity : Activity() {
                 "Voz en francés sin internet: Ajustes de Android › Idioma › Salida de texto a voz › instala Français (France)."
         })
 
-        val render = {
+        var view = modelIdx  // modelo que estás mirando (no tiene por qué ser el que se usa)
+        val use = Button(this).apply { text = "Usar este modelo" }
+        box.addView(use, 2)
+        lateinit var render: () -> Unit
+        render = {
             list.removeAllViews()
             MODELS.forEachIndexed { i, m ->
-                val sel = i == modelIdx
+                val sel = i == view
                 val ok = isDownloaded(root, m)
+                val tags = listOfNotNull(if (i == modelIdx && ok) "★ En uso" else null, if (ok) "✓ Descargado" else "No descargado")
                 list.addView(TextView(this).apply {
-                    text = (if (sel) "●  " else "○  ") + m.label + if (ok) "\n     ✓ Descargado" else ""
+                    text = m.label + "\n" + tags.joinToString("   ")
                     textSize = 15f; setTextColor(if (sel) TEXT else DIM)
-                    setPadding(dp(10), dp(10), dp(10), dp(10))
-                    background = if (sel) round(CARD, 12) else null
-                    setOnClickListener { if (!downloading && listenJob == null) { modelIdx = i; refresh() } }
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    background = if (sel) round(ACCENT, 12) else null
+                    setOnClickListener { view = i; render() }
                 })
             }
-            val ok = isDownloaded(root, model())
+            val ok = isDownloaded(root, MODELS[view])
+            val idle = !downloading && listenJob == null
+            use.isEnabled = idle && ok && view != modelIdx
+            use.text = if (ok && view == modelIdx) "★ Este es el que se usa" else if (ok) "Usar este modelo" else "Descárgalo para poder usarlo"
             action.text = if (ok) "Borrar este modelo" else "Descargar este modelo"
-            action.isEnabled = !downloading && listenJob == null
+            action.isEnabled = idle
             if (!downloading) st.text = buildString {
                 if (speedText.isNotEmpty()) append("Última velocidad medida: $speedText\n")
                 append("Traductores listos: ${translatorReady.size}/3")
             }
         }
-        action.setOnClickListener { downloadOrDelete() }
+        use.setOnClickListener { modelIdx = view; refresh() }
+        action.setOnClickListener { downloadOrDelete(MODELS[view]) }
         dialogRefresh = render; render()
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Ajustes").setView(ScrollView(this).apply { addView(box) })
@@ -243,8 +252,7 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun downloadOrDelete() {
-        val m = model()
+    private fun downloadOrDelete(m: AsrModel) {
         if (isDownloaded(root, m)) {
             if (loadedKey?.startsWith(m.id + "/") == true) { recognizer?.release(); recognizer = null; loadedKey = null }
             modelDir(root, m).deleteRecursively(); refresh(); return
@@ -263,6 +271,7 @@ class MainActivity : Activity() {
                     extractTarBz2(arc, root); arc.delete()
                     File(modelDir(root, m), ".ok").createNewFile()
                 }
+                if (!isDownloaded(root, model())) modelIdx = MODELS.indexOf(m)  // si no había ninguno en uso, usa este
             } catch (e: Exception) { say("Error: ${e.message}") }
             downloading = false; refresh()
         }
@@ -271,7 +280,13 @@ class MainActivity : Activity() {
     // ---------- Escucha ----------
     private fun toggle() {
         if (listenJob != null) { listenJob?.cancel(); listenJob = null; refresh(); return }
-        if (!isDownloaded(root, model()) || !vadFile.exists()) { openSettings(); return }
+        if (!isDownloaded(root, model())) {
+            val any = MODELS.indexOfFirst { isDownloaded(root, it) }
+            if (any >= 0) modelIdx = any
+        }
+        if (!isDownloaded(root, model()) || !vadFile.exists()) {
+            Toast.makeText(this, "Primero descarga un modelo de voz", Toast.LENGTH_SHORT).show(); openSettings(); return
+        }
         start()
     }
 
