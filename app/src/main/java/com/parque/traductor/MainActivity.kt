@@ -132,6 +132,10 @@ class MainActivity : Activity() {
             text = "Traductor"; textSize = 24f; setTextColor(TEXT); setTypeface(null, Typeface.BOLD)
         }, LinearLayout.LayoutParams(0, -2, 1f))
         header.addView(TextView(this).apply {
+            text = "🎚"; textSize = 24f; setTextColor(DIM); setPadding(dp(12), dp(4), dp(8), dp(4))
+            setOnClickListener { openMicSettings() }
+        })
+        header.addView(TextView(this).apply {
             text = "⚙"; textSize = 26f; setTextColor(DIM); setPadding(dp(12), dp(4), dp(4), dp(4))
             setOnClickListener { openSettings() }
         })
@@ -237,8 +241,107 @@ class MainActivity : Activity() {
     private fun needed(m: Mode) = if (m.src == "auto") setOf("fr>es", "en>es") else setOf("${m.src}>${m.tgt}")
 
     // ---------- Métricas ----------
-    private fun stats(m: AsrModel) = Stats.load(prefs.getString("stats_" + m.id, null))
-    private fun saveStats(m: AsrModel, st: Stats) { prefs.edit().putString("stats_" + m.id, st.save()).apply() }
+    private fun stats(m: AsrModel, cfg: String = cfgName()) = Stats.load(prefs.getString("stats_${m.id}|$cfg", null))
+    private fun saveStats(m: AsrModel, st: Stats, cfg: String) { prefs.edit().putString("stats_${m.id}|$cfg", st.save()).apply() }
+    private fun allStats(m: AsrModel) = prefs.all.keys.filter { it.startsWith("stats_${m.id}|") }
+        .map { it.substringAfter("|") to Stats.load(prefs.getString(it, null)) }.sortedBy { it.second.rtf }
+
+    // ---------- Ajustes de micrófono ----------
+    private val SOURCES = listOf(
+        Triple("Voz", MediaRecorder.AudioSource.VOICE_RECOGNITION, "Modo de Android pensado para dictado. Procesado ligero."),
+        Triple("Llamada", MediaRecorder.AudioSource.VOICE_COMMUNICATION, "Usa la cancelación de ruido de las llamadas del móvil."),
+        Triple("Sin procesar", MediaRecorder.AudioSource.UNPROCESSED, "Audio bruto, sin filtros del sistema."),
+        Triple("Normal", MediaRecorder.AudioSource.MIC, "Micrófono estándar, con el procesado que decida el fabricante."),
+    )
+    private val SENS = listOf(Triple("Baja", 0.6f, "Solo voz clara; ignora más música y ruido."),
+        Triple("Normal", 0.45f, "Equilibrado."), Triple("Alta", 0.3f, "Capta voz lejana o floja, pero también más ruido."))
+    private fun pi(k: String, d: Int) = prefs.getInt(k, d)
+    private fun pb(k: String) = prefs.getBoolean(k, false)
+    private fun denoiseFile(k: Int) = File(root, DENOISERS[k].file)
+    /** Nombre corto de la configuración, para guardar las métricas aparte. */
+    private fun cfgName() = listOfNotNull(SOURCES[pi("src", 0)].first,
+        if (pb("ns")) "supresor" else null, if (pb("agc")) "volumen auto" else null,
+        if (pi("den", 0) > 0) DENOISERS[pi("den", 0)].label else null,
+        "sensib. " + SENS[pi("sens", 1)].first.lowercase()).joinToString(" · ")
+
+    private fun openMicSettings() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(20), dp(18), dp(16)) }
+        box.addView(TextView(this).apply { text = "Micrófono y ruido"; textSize = 22f; setTextColor(TEXT); setTypeface(null, Typeface.BOLD) })
+        box.addView(TextView(this).apply {
+            text = "Las métricas se guardan por separado para cada combinación, así puedes comparar con el mismo vídeo."
+            textSize = 13f; setTextColor(DIM); setPadding(0, dp(4), 0, dp(8))
+        })
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(ScrollView(this).apply { addView(body) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        val cfgLine = TextView(this).apply { textSize = 12f; setTextColor(ACCENT); setPadding(0, dp(10), 0, 0) }
+        box.addView(cfgLine)
+        val close = TextView(this).apply { text = "Cerrar"; textSize = 15f; setTextColor(DIM); gravity = Gravity.CENTER; setPadding(0, dp(14), 0, 0) }
+        box.addView(close)
+
+        lateinit var render: () -> Unit
+        fun section(t: String) = body.addView(TextView(this).apply {
+            text = t; textSize = 14f; setTextColor(TEXT); setTypeface(null, Typeface.BOLD); setPadding(0, dp(16), 0, dp(6))
+        })
+        fun note(t: String) = body.addView(TextView(this).apply { text = t; textSize = 12f; setTextColor(DIM); setPadding(0, dp(4), 0, 0) })
+        fun choice(key: String, def: Int, labels: List<String>, descs: List<String>) {
+            val row = LinearLayout(this)
+            labels.forEachIndexed { i, l ->
+                val on = pi(key, def) == i
+                row.addView(TextView(this).apply {
+                    text = l; textSize = 13f; gravity = Gravity.CENTER; setPadding(dp(4), dp(9), dp(4), dp(9))
+                    setTextColor(if (on) Color.WHITE else DIM); background = round(if (on) ACCENT else CARD, 14)
+                    setOnClickListener { prefs.edit().putInt(key, i).apply(); onMicChanged(); render() }
+                }, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
+            }
+            body.addView(row); note(descs[pi(key, def)])
+        }
+        fun toggle(key: String, title: String, desc: String, available: Boolean) {
+            val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(6), 0, dp(6)) }
+            val txt = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            txt.addView(TextView(this).apply { text = title; textSize = 15f; setTextColor(TEXT) })
+            txt.addView(TextView(this).apply { text = if (available) desc else "No disponible en este móvil."; textSize = 12f; setTextColor(DIM) })
+            row.addView(txt, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(Switch(this).apply {
+                isChecked = pb(key) && available; isEnabled = available
+                setOnCheckedChangeListener { _, v -> prefs.edit().putBoolean(key, v).apply(); onMicChanged(); render() }
+            })
+            body.addView(row)
+        }
+        render = {
+            body.removeAllViews()
+            section("Fuente del micrófono")
+            choice("src", 0, SOURCES.map { it.first }, SOURCES.map { it.third })
+            section("Filtros del móvil")
+            toggle("ns", "Supresión de ruido", "Filtro de ruido de Android.", android.media.audiofx.NoiseSuppressor.isAvailable())
+            toggle("agc", "Volumen automático", "Sube la voz cuando el altavoz está lejos.", android.media.audiofx.AutomaticGainControl.isAvailable())
+            section("Limpieza de voz con IA (sin internet)")
+            choice("den", 0, DENOISERS.map { it.label }, DENOISERS.map { it.desc })
+            val k = pi("den", 0)
+            if (k > 0) note(if (denoiseFile(k).exists()) "✓ Modelo descargado" else "Se descarga solo (muy pequeño). Necesita internet esta vez.")
+            note("Ojo: limpiar el audio no siempre mejora el reconocimiento; compruébalo con las métricas y escuchando el resultado.")
+            section("Sensibilidad para detectar voz")
+            choice("sens", 1, SENS.map { it.first }, SENS.map { it.third })
+            cfgLine.text = "Configuración actual: " + cfgName() +
+                if (listenJob != null) "\nLos cambios se aplican al volver a pulsar el micrófono." else ""
+        }
+        render()
+        val d = AlertDialog.Builder(this).setView(box).create()
+        close.setOnClickListener { d.dismiss() }
+        d.show()
+        d.window?.setBackgroundDrawable(round(BG, 24))
+        d.window?.setLayout((resources.displayMetrics.widthPixels * 0.94).toInt(), (resources.displayMetrics.heightPixels * 0.85).toInt())
+    }
+
+    /** Descarga el modelo de limpieza si hace falta. */
+    private fun onMicChanged() {
+        val k = pi("den", 0); if (k == 0) return
+        val f = denoiseFile(k); if (f.exists()) return
+        scope.launch {
+            try { withContext(Dispatchers.IO) { download(DENOISE_BASE + DENOISERS[k].file, f) { _, _ -> } }
+                Toast.makeText(this@MainActivity, "${DENOISERS[k].label} descargado", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) { Toast.makeText(this@MainActivity, "No se pudo descargar ${DENOISERS[k].label}", Toast.LENGTH_LONG).show() }
+        }
+    }
     private fun x(v: Double) = "%.2f×".format(v)
     private fun sec(v: Double) = "%.2f s".format(v)
 
@@ -344,8 +447,10 @@ class MainActivity : Activity() {
     }
 
     private fun showInfo(m: AsrModel, after: () -> Unit) {
+        val cur = cfgName()
+        val others = allStats(m).filter { it.first != cur && it.second.finals > 0 }
         val s = stats(m)
-        val metrics = if (s.finals == 0 && s.loads == 0) "Aún no hay métricas: usa este modelo un rato para medirlo."
+        val metrics = (if (s.finals == 0 && s.loads == 0) "Aún no hay métricas con la configuración actual."
         else buildString {
             append("Velocidad media: ${x(s.rtf)}  ")
             append(when { s.rtf == 0.0 -> ""; s.rtf < 0.3 -> "(va sobrado)"; s.rtf < 0.7 -> "(va bien)"; s.rtf < 1 -> "(justo)"; else -> "(se retrasa)" })
@@ -355,20 +460,22 @@ class MainActivity : Activity() {
             if (s.drafts > 0) append("\nBorradores en directo: ${s.drafts}, ${sec(s.draftCalc / s.drafts)} de media cada uno")
             append("\nTiempo de carga: ${sec(s.lastLoad)} (cargado ${s.loads} veces)")
             if (s.lastUsed > 0) append("\nÚltimo uso: " + java.text.DateFormat.getDateTimeInstance().format(java.util.Date(s.lastUsed)))
-            append("\n\nLa velocidad es tiempo de cálculo ÷ duración del audio: 0,10× = tarda 1 s por cada 10 s de voz.")
-        }
+        }) + (if (others.isEmpty()) "" else "\n\nCon otras configuraciones:\n" +
+            others.joinToString("\n") { (c, o) -> "• $c: ${x(o.rtf)}, ${o.finals} frases" }) +
+            "\n\nLa velocidad es tiempo de cálculo ÷ duración del audio: 0,10× = tarda 1 s por cada 10 s de voz."
         val tv = TextView(this).apply {
             textSize = 14f; setTextColor(TEXT); setPadding(dp(22), dp(10), dp(22), dp(10))
             val sb = SpannableStringBuilder()
             fun head(h: String) { val a = sb.length; sb.append(h).append("\n"); sb.setSpan(ForegroundColorSpan(ACCENT), a, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
             head("${m.size} · ${m.tag}"); sb.append(m.info).append("\n\n")
-            head("Métricas en tu móvil"); sb.append(metrics)
+            head("Métricas en tu móvil · $cur"); sb.append(metrics)
             text = sb
         }
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(m.name).setView(ScrollView(this).apply { addView(tv) })
             .setPositiveButton("Cerrar", null)
-            .setNeutralButton("Reiniciar métricas") { _, _ -> prefs.edit().remove("stats_" + m.id).apply(); after() }
+            .setNeutralButton("Borrar métricas") { _, _ ->
+                prefs.edit().apply { prefs.all.keys.filter { it.startsWith("stats_${m.id}|") }.forEach { remove(it) } }.apply(); after() }
             .show()
     }
 
@@ -431,7 +538,12 @@ class MainActivity : Activity() {
         val job = scope.launch {
             refresh()
             status.text = "Cargando ${m.name}…"
-            val st = stats(m); st.lastUsed = System.currentTimeMillis()
+            val cfg = cfgName()
+            val st = stats(m, cfg); st.lastUsed = System.currentTimeMillis()
+            val dk = pi("den", 0)
+            val den = if (dk > 0 && denoiseFile(dk).exists()) withContext(Dispatchers.Default) {
+                runCatching { buildDenoiser(denoiseFile(dk), dk) }.getOrNull() } else null
+            if (dk > 0 && den == null) Toast.makeText(this@MainActivity, "Limpieza IA no disponible, sigo sin ella", Toast.LENGTH_SHORT).show()
             val tl = System.nanoTime()
             val rec = withContext(Dispatchers.Default) {
                 val key = m.id + "/" + md.asr
@@ -441,12 +553,13 @@ class MainActivity : Activity() {
                 }
                 recognizer!!
             }
-            saveStats(m, st)
+            saveStats(m, st, cfg)
             status.text = "Escuchando con ${m.name}…"
             var last = ""
             val wake = Channel<Unit>(Channel.CONFLATED)
             fun decode(samples: FloatArray): String {
-                val st = rec.createStream(); st.acceptWaveform(samples, 16000); rec.decode(st)
+                val clean = if (den != null) denoise(den, samples) else samples
+                val st = rec.createStream(); st.acceptWaveform(clean, 16000); rec.decode(st)
                 val t = rec.getResult(st).text.trim(); st.release(); return t
             }
             // Trabajador: primero frases cerradas, luego el borrador más reciente
@@ -462,7 +575,7 @@ class MainActivity : Activity() {
                         calc += c; audio += au
                         lastFinal.set(f.first)
                         withContext(Dispatchers.Main) {
-                            st.addFinal(au, c); saveStats(m, st)
+                            st.addFinal(au, c); saveStats(m, st, cfg)
                             last = "último ${"%.1f".format(au)} s → ${sec(c)}"
                             status.text = "${m.name} · velocidad ${x(calc / audio)} · $last"
                             onFinal(text, md)
@@ -479,7 +592,7 @@ class MainActivity : Activity() {
             }
             withContext(Dispatchers.IO) { capture { wake.trySend(Unit) } }
             wake.trySend(Unit); delay(300); wake.close(); worker.join()
-            closePara(md); saveStats(m, st)
+            closePara(md); saveStats(m, st, cfg); den?.release()
         }
         listenJob = job
         job.invokeOnCompletion { scope.launch { if (listenJob === job) listenJob = null; refresh() } }
@@ -487,11 +600,15 @@ class MainActivity : Activity() {
 
     /** Micro → VAD. Mientras alguien habla, cada 0,5 s manda un borrador; al cerrar la frase, la versión final. */
     private suspend fun capture(wake: () -> Unit) {
-        val vad = buildVad(vadFile, 12f)
+        val vad = buildVad(vadFile, 12f, SENS[pi("sens", 1)].second)
         val minBuf = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         @Suppress("MissingPermission")
-        val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
+        val rec = AudioRecord(SOURCES[pi("src", 0)].second, 16000,
             AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, 16000))
+        val ns = if (pb("ns") && android.media.audiofx.NoiseSuppressor.isAvailable())
+            android.media.audiofx.NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true } else null
+        val agc = if (pb("agc") && android.media.audiofx.AutomaticGainControl.isAvailable())
+            android.media.audiofx.AutomaticGainControl.create(rec.audioSessionId)?.apply { enabled = true } else null
         val pcm = ShortArray(512)
         val pre = ArrayDeque<FloatArray>()      // ~0,4 s de audio previo
         val cur = ArrayList<FloatArray>()        // frase en curso
@@ -527,7 +644,7 @@ class MainActivity : Activity() {
                 }
             }
         } finally {
-            rec.stop(); rec.release()
+            ns?.release(); agc?.release(); rec.stop(); rec.release()
             vad.flush(); while (!vad.empty()) { finals.add(utt to vad.front().samples); vad.pop(); utt++ }
             wake(); vad.release()
         }

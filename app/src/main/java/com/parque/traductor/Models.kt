@@ -139,14 +139,44 @@ fun buildRecognizer(root: File, m: AsrModel, threads: Int, lang: String): Offlin
     return OfflineRecognizer(assetManager = null, config = OfflineRecognizerConfig(modelConfig = mc))
 }
 
-fun buildVad(vadFile: File, maxSeconds: Float) = Vad(
+fun buildVad(vadFile: File, maxSeconds: Float, threshold: Float = 0.45f) = Vad(
     assetManager = null,
     config = VadModelConfig(
         sileroVadModelConfig = SileroVadModelConfig(
-            model = vadFile.absolutePath, threshold = 0.45f,
+            model = vadFile.absolutePath, threshold = threshold,
             minSilenceDuration = 0.6f, minSpeechDuration = 0.25f,
             windowSize = 512, maxSpeechDuration = maxSeconds,
         ),
         sampleRate = 16000, numThreads = 1,
     ),
 )
+
+// ---------- Micrófono y limpieza de ruido ----------
+data class Denoise(val label: String, val file: String, val desc: String)
+val DENOISERS = listOf(
+    Denoise("Ninguna", "", "El audio va tal cual al reconocimiento."),
+    Denoise("GTCRN", "gtcrn_simple.onnx", "Red muy ligera (~0,5 MB). Quita ruido de fondo constante gastando muy poco."),
+    Denoise("DPDFNet", "dpdfnet_baseline.onnx", "Basada en DeepFilterNet. Limpia mejor, sobre todo ruido variable, y gasta algo más."),
+)
+const val DENOISE_BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/"
+
+fun buildDenoiser(file: File, kind: Int): OfflineSpeechDenoiser = OfflineSpeechDenoiser(
+    assetManager = null,
+    config = OfflineSpeechDenoiserConfig(model = OfflineSpeechDenoiserModelConfig(
+        gtcrn = if (kind == 1) OfflineSpeechDenoiserGtcrnModelConfig(model = file.absolutePath) else OfflineSpeechDenoiserGtcrnModelConfig(),
+        dpdfnet = if (kind == 2) OfflineSpeechDenoiserDpdfNetModelConfig(model = file.absolutePath) else OfflineSpeechDenoiserDpdfNetModelConfig(),
+        numThreads = 2,
+    )),
+)
+
+/** Limpia un trozo de audio y lo devuelve a 16 kHz. */
+fun denoise(d: OfflineSpeechDenoiser, x: FloatArray): FloatArray {
+    val out = d.run(x, 16000)
+    if (out.sampleRate == 16000) return out.samples
+    val r = out.sampleRate / 16000.0; val n = (out.samples.size / r).toInt()
+    return FloatArray(n) { i ->
+        val p = i * r; val j = p.toInt(); val f = (p - j).toFloat()
+        val a = out.samples[minOf(j, out.samples.size - 1)]; val b = out.samples[minOf(j + 1, out.samples.size - 1)]
+        a + (b - a) * f
+    }
+}
