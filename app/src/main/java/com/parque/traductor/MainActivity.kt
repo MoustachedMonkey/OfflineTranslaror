@@ -38,6 +38,7 @@ private val BG = Color.rgb(18, 18, 20)
 private val CARD = Color.rgb(32, 32, 36)
 private val ACCENT = Color.rgb(66, 133, 244)
 private val RED = Color.rgb(234, 67, 53)
+private val GREEN = Color.rgb(52, 168, 83)
 private val TEXT = Color.WHITE
 private val DIM = Color.rgb(150, 150, 158)
 
@@ -83,14 +84,18 @@ class MainActivity : Activity() {
     private lateinit var history: LinearLayout
     private lateinit var mic: TextView
     private lateinit var status: TextView
-    private var dialogStatus: TextView? = null
     private var dialogRefresh: (() -> Unit)? = null
 
     // Reconocimiento
     private var recognizer: OfflineRecognizer? = null
     private var loadedKey: String? = null
     private var listenJob: Job? = null
-    private var downloading = false
+    /** Descargas en marcha (pueden ser varias a la vez), visibles en la pantalla principal y en ajustes. */
+    private class Dl(var done: Long = 0, var total: Long = 0, var phase: String = "Conectando…", var error: Boolean = false)
+    private val downloads = LinkedHashMap<String, Dl>()
+    private val vadLock = kotlinx.coroutines.sync.Mutex()
+    private lateinit var dlPanel: LinearLayout
+    @Volatile private var lastDlUi = 0L
     private val finals = ConcurrentLinkedQueue<Pair<Int, FloatArray>>()
     private val partial = AtomicReference<Pair<Int, FloatArray>?>(null)
     private val lastFinal = AtomicInteger(0)
@@ -159,6 +164,10 @@ class MainActivity : Activity() {
         history = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4), dp(8), dp(4), 0) }
         col.addView(ScrollView(this).apply { addView(history) }, LinearLayout.LayoutParams(-1, 0, 1f))
 
+        // Descargas en curso
+        dlPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(dlPanel)
+
         // Botón de micro
         mic = TextView(this).apply {
             text = "🎤"; textSize = 34f; gravity = Gravity.CENTER
@@ -192,7 +201,29 @@ class MainActivity : Activity() {
             !translatorReady.containsAll(needed(mode())) -> "Falta el traductor: abre la app con wifi una vez"
             else -> "Listo · ${model().name} · sin internet"
         }
+        renderDownloads(dlPanel)
         dialogRefresh?.invoke()
+    }
+
+    private fun dlRow(m: AsrModel, d: Dl): View {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(6), 0, dp(2)) }
+        val mb = if (d.total > 0) " · ${d.done / 1_000_000} de ${d.total / 1_000_000} MB" else if (d.done > 0) " · ${d.done / 1_000_000} MB" else ""
+        box.addView(TextView(this).apply {
+            text = "${m.name}: ${d.phase}" + if (d.phase.startsWith("Descargando")) mb else ""
+            textSize = 12f; setTextColor(if (d.error) RED else DIM)
+        })
+        if (!d.error) box.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000; progressTintList = android.content.res.ColorStateList.valueOf(GREEN)
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(GREEN)
+            if (d.total > 0 && d.phase.startsWith("Descargando")) progress = (d.done * 1000 / d.total).toInt()
+            else isIndeterminate = true
+        }, LinearLayout.LayoutParams(-1, dp(8)))
+        return box
+    }
+
+    private fun renderDownloads(panel: LinearLayout) {
+        panel.removeAllViews()
+        downloads.forEach { (id, d) -> MODELS.find { it.id == id }?.let { panel.addView(dlRow(it, d)) } }
     }
 
     private fun needed(m: Mode) = if (m.src == "auto") setOf("fr>es", "en>es") else setOf("${m.src}>${m.tgt}")
@@ -204,8 +235,6 @@ class MainActivity : Activity() {
     private fun sec(v: Double) = "%.2f s".format(v)
 
     // ---------- Ajustes (modelos) ----------
-    private var dialogProgress: ProgressBar? = null
-    private val GREEN = Color.rgb(52, 168, 83)
 
     private fun pill(t: String, color: Int) = TextView(this).apply {
         text = t; textSize = 10f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD)
@@ -229,14 +258,8 @@ class MainActivity : Activity() {
         })
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         box.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
-        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 1000; visibility = View.GONE
-            progressTintList = android.content.res.ColorStateList.valueOf(ACCENT)
-        }
-        box.addView(progress, LinearLayout.LayoutParams(-1, dp(10)).apply { topMargin = dp(10) })
-        dialogProgress = progress
-        val st = TextView(this).apply { textSize = 13f; setTextColor(DIM); setPadding(0, dp(6), 0, dp(10)) }
-        box.addView(st); dialogStatus = st
+        val st = TextView(this).apply { textSize = 13f; setTextColor(DIM); setPadding(0, dp(10), 0, dp(10)) }
+        box.addView(st)
         val btnRow = LinearLayout(this)
         val use = bigButton("", ACCENT); val act = bigButton("", CARD)
         btnRow.addView(use, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
@@ -271,6 +294,7 @@ class MainActivity : Activity() {
                 if (inUse) pills.addView(pill("EN USO", ACCENT), LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
                 pills.addView(if (ok) pill("DESCARGADO", GREEN) else pill("NO DESCARGADO", Color.rgb(70, 70, 76)))
                 left.addView(pills)
+                downloads[m.id]?.let { left.addView(dlRow(m, it)) }
                 card.addView(left, LinearLayout.LayoutParams(0, -2, 1f))
                 card.addView(TextView(this).apply {
                     text = "ⓘ"; textSize = 24f; setTextColor(ACCENT); setPadding(dp(14), dp(6), dp(10), dp(6))
@@ -279,16 +303,19 @@ class MainActivity : Activity() {
                 list.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
             }
             val m = MODELS[view]; val ok = isDownloaded(root, m)
-            val idle = !downloading && listenJob == null
+            val busy = downloads[m.id]?.error == false
+            val idle = !busy && listenJob == null
             use.text = when { !ok -> "Usar"; view == modelIdx -> "★ En uso"; else -> "Usar este" }
             use.alpha = if (idle && ok && view != modelIdx) 1f else 0.35f
             use.isEnabled = idle && ok && view != modelIdx
-            act.text = if (ok) "Borrar" else "⬇ Descargar"
+            act.text = if (busy) "Descargando…" else if (ok) "Borrar" else "⬇ Descargar"
             act.setTextColor(if (ok) RED else Color.WHITE)
             act.background = round(if (ok) CARD else GREEN, 14)
-            act.alpha = if (idle) 1f else 0.35f; act.isEnabled = idle
-            progress.visibility = if (downloading) View.VISIBLE else View.GONE
-            if (!downloading) st.text = "Traductores sin conexión: ${translatorReady.size}/3 listos"
+            val canAct = !busy && (!ok || listenJob == null)  // se puede descargar mientras escuchas
+            act.alpha = if (canAct) 1f else 0.35f; act.isEnabled = canAct
+            if (busy) act.background = round(CARD, 14)
+            st.text = "Traductores sin conexión: ${translatorReady.size}/3 listos" +
+                if (downloads.isNotEmpty()) " · ${downloads.size} descarga(s) en marcha" else ""
         }
         use.setOnClickListener { modelIdx = view; refresh() }
         act.setOnClickListener {
@@ -300,7 +327,7 @@ class MainActivity : Activity() {
         }
         dialogRefresh = render; render()
         val d = AlertDialog.Builder(this).setView(box)
-            .setOnDismissListener { dialogRefresh = null; dialogStatus = null; dialogProgress = null }
+            .setOnDismissListener { dialogRefresh = null }
             .create()
         close.setOnClickListener { d.dismiss() }
         d.show()
@@ -338,29 +365,39 @@ class MainActivity : Activity() {
     }
 
     private fun downloadOrDelete(m: AsrModel) {
+        if (downloads[m.id]?.error == false) return
         if (isDownloaded(root, m)) {
             if (loadedKey?.startsWith(m.id + "/") == true) { recognizer?.release(); recognizer = null; loadedKey = null }
             modelDir(root, m).deleteRecursively(); refresh(); return
         }
-        downloading = true; dialogProgress?.isIndeterminate = false; dialogProgress?.progress = 0; refresh()
+        val d = Dl(); downloads[m.id] = d; refresh()
+        val ui = {  // como mucho 2 refrescos por segundo
+            val now = System.currentTimeMillis()
+            if (now - lastDlUi > 500) { lastDlUi = now; scope.launch { refresh() } }
+        }
         scope.launch {
-            val say = { t: String -> scope.launch { dialogStatus?.text = t; status.text = t } }
             try {
                 withContext(Dispatchers.IO) {
-                    if (!vadFile.exists()) download(VAD_URL, vadFile) { _, _ -> }
+                    vadLock.lock()
+                    try { if (!vadFile.exists()) download(VAD_URL, vadFile) { _, _ -> } } finally { vadLock.unlock() }
                     val arc = File(root, m.archive + ".tar.bz2")
-                    download("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${m.archive}.tar.bz2", arc) { d, t ->
-                        say("Descargando ${m.name}: ${d / 1_000_000} de ${if (t > 0) t / 1_000_000 else "?"} MB…")
-                        if (t > 0) scope.launch { dialogProgress?.progress = (d * 1000 / t).toInt() }
+                    d.phase = "Descargando"
+                    download("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${m.archive}.tar.bz2", arc) { done, total ->
+                        d.done = done; d.total = total; ui()
                     }
-                    scope.launch { dialogProgress?.isIndeterminate = true }
-                    say("Descomprimiendo… (un par de minutos)")
+                    d.phase = "Descomprimiendo… (un par de minutos)"; scope.launch { refresh() }
+                    modelDir(root, m).deleteRecursively()
                     extractTarBz2(arc, root); arc.delete()
                     File(modelDir(root, m), ".ok").createNewFile()
                 }
+                downloads.remove(m.id)
                 if (!isDownloaded(root, model())) modelIdx = MODELS.indexOf(m)  // si no había ninguno en uso, usa este
-            } catch (e: Exception) { say("Error: ${e.message}") }
-            downloading = false; refresh()
+                Toast.makeText(this@MainActivity, "${m.name} descargado", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                d.phase = "Error: ${e.message}"; d.error = true; refresh()
+                delay(8000); if (downloads[m.id] === d) downloads.remove(m.id)
+            }
+            refresh()
         }
     }
 
